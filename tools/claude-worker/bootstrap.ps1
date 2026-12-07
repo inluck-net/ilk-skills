@@ -420,16 +420,45 @@ function Write-WorkerConfig {
   # values correctly; the literal env-var keys below also satisfy the
   # bootstrap's grep-based safety checks.
   Backup-IfPresent $settingsFile
-  $settings = [ordered]@{
-    env = [ordered]@{
-      ANTHROPIC_BASE_URL   = $BaseUrl
-      ANTHROPIC_AUTH_TOKEN = $AuthToken
-      ANTHROPIC_MODEL      = $Model
+
+  # MERGE, never replace -- parity with bootstrap.sh (e6783149). settings.json
+  # is not provider state alone: it also carries the worker's hooks, theme and
+  # permission flags, and a full overwrite silently disarmed the PreToolUse
+  # guards. Provider keys are replaced wholesale (no stale ANTHROPIC_* or
+  # CLAUDE_CODE_* may outlive a switch); every other key, in env or top level,
+  # is preserved. An existing file that does not parse is treated as empty,
+  # as bootstrap.sh does; the backup above keeps its bytes.
+  $settings = [ordered]@{}
+  $oldEnv = $null
+  if (Test-Path -LiteralPath $settingsFile) {
+    $existing = $null
+    try {
+      $existing = Get-Content -LiteralPath $settingsFile -Raw -Encoding utf8 | ConvertFrom-Json
+    } catch {
+      $existing = $null
+    }
+    if ($existing -is [System.Management.Automation.PSCustomObject]) {
+      foreach ($prop in $existing.PSObject.Properties) {
+        if ($prop.Name -eq 'env') { $oldEnv = $prop.Value } else { $settings[$prop.Name] = $prop.Value }
+      }
     }
   }
-  $settings | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $settingsFile -Encoding utf8
+  $newEnv = [ordered]@{}
+  if ($oldEnv -is [System.Management.Automation.PSCustomObject]) {
+    foreach ($prop in $oldEnv.PSObject.Properties) {
+      if (-not ($prop.Name.StartsWith('ANTHROPIC_') -or $prop.Name.StartsWith('CLAUDE_CODE_'))) {
+        $newEnv[$prop.Name] = $prop.Value
+      }
+    }
+  }
+  $newEnv['ANTHROPIC_BASE_URL']   = $BaseUrl
+  $newEnv['ANTHROPIC_AUTH_TOKEN'] = $AuthToken
+  $newEnv['ANTHROPIC_MODEL']      = $Model
+  $settings['env'] = $newEnv
+  # Depth 20: hooks nest well past the default (hooks.PreToolUse[].hooks[].command).
+  $settings | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $settingsFile -Encoding utf8
   Restrict-Acl $settingsFile
-  Write-Host "  wrote $settingsFile (auth token $(Format-Secret $AuthToken))"
+  Write-Host "  merged provider env into $settingsFile (other settings preserved; auth token $(Format-Secret $AuthToken))"
 
   # Minimal .claude.json: worker starts with no MCP servers. Never clobber an
   # existing one -- the user may have curated a small worker MCP set already.
